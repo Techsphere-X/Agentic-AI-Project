@@ -258,6 +258,9 @@ def update_connection(
         conn.last_health_message = None
         conn.last_latency_ms = None
         conn.last_checked_at = None
+        conn.last_dag_hash = None
+        conn.next_monitor_at = None
+        conn.monitor_failure_count = 0
 
     if changed:
         audit_service.record(

@@ -55,6 +55,10 @@ class Settings(BaseSettings):
     # connection counts as live only if it answered within ~2 intervals (see airflow_service).
     AIRFLOW_MONITOR_ENABLED: bool = True
     AIRFLOW_MONITOR_INTERVAL_SECONDS: int = 30
+    AIRFLOW_HEALTHY_POLL_INTERVAL_SECONDS: int = 120
+    AIRFLOW_FAILED_POLL_MAX_SECONDS: int = 300
+    AIRFLOW_MONITOR_RETRIES: int = 2
+    AIRFLOW_MONITOR_RETRY_BASE_SECONDS: float = 0.25
     # Zero preserves the existing every-cycle monitor behavior; raise this to reuse fresh DAG lists.
     AIRFLOW_DAG_SYNC_MIN_INTERVAL_SECONDS: int = 0
 

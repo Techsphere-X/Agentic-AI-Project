@@ -57,15 +57,23 @@ After pulling Plan 1, run `alembic upgrade head` to create the incident tables.
 ## Connection monitor
 
 With `AIRFLOW_MONITOR_ENABLED=true` (default), the server lists DAGs from every active
-connection every `AIRFLOW_MONITOR_INTERVAL_SECONDS` (30s). Success refreshes the DAG list and
-marks the connection `HEALTHY`; failure stores the reason (`UNREACHABLE`, `UNAUTHORIZED`, ...).
-Each status change is written to the audit log as `airflow_conn.status_changed`.
+connection every `AIRFLOW_MONITOR_INTERVAL_SECONDS` (30s). Healthy connections use
+`AIRFLOW_HEALTHY_POLL_INTERVAL_SECONDS` (120s by default), while failures back off
+exponentially up to `AIRFLOW_FAILED_POLL_MAX_SECONDS`. Each poll has the configured Airflow
+connect/read timeouts and retries transient failures up to `AIRFLOW_MONITOR_RETRIES` times.
 
-The API reports `is_live` on every connection: `HEALTHY` and checked within two monitor
-intervals. The UI only shows a connection's DAGs while it is live; otherwise it shows
+The last DAG list is cached in `monitored_dags` and identified by a fingerprint on the
+connection. An unchanged list avoids rewriting DAG rows; connection health is still refreshed.
+Each status change is written to the audit log as `airflow_conn.status_changed`. Structured
+`airflow_monitor_poll` logs include attempts, latency, success, and DAG-change counts.
+
+The API reports `is_live` on every connection: `HEALTHY` and checked within two healthy-poll
+intervals plus the configured request timeouts. The UI only shows a connection's DAGs while it is live; otherwise it shows
 "Connection lost" / "Airflow not connected". Operators can force a check with
 `POST /api/v1/airflow/connections/{id}/refresh` ("Retry now"). Only one worker polls
 (`connections` lease in `detection_leases`).
+
+After upgrading, run `alembic upgrade head` to add the monitor fingerprint and backoff state.
 
 ## Automation (Plan 2)
 

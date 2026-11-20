@@ -88,6 +88,9 @@ def test_cycle_refreshes_dags_and_marks_healthy(
 
     # DAG removed in Airflow is marked not present on the next cycle.
     airflow.server.dags = airflow.server.dags[:1]
+    conn = _conn(db, conn_id)
+    conn.next_monitor_at = None
+    db.commit()
     connection_monitor_service.run_cycle(db)
     db.expire_all()
     present = {d.dag_id: d.is_present for d in db.scalars(select(MonitoredDag))}
@@ -107,6 +110,57 @@ def test_cycle_skips_fresh_dag_sync(
     assert {d.dag_id for d in db.scalars(select(MonitoredDag)).all()} == {"etl_a", "etl_b"}
 
 
+def test_healthy_connection_uses_cached_dags_until_next_poll(
+    db: Session, airflow: Switchable, conn_id: uuid.UUID
+) -> None:
+    connection_monitor_service.run_cycle(db)
+    request_count = len(airflow.server.requests)
+
+    summary = connection_monitor_service.run_cycle(db)
+
+    assert summary.skipped == 1
+    assert summary.poll_requests == 0
+    assert len(airflow.server.requests) == request_count
+    assert _conn(db, conn_id).last_dag_hash is not None
+
+
+def test_unchanged_dags_skip_reconciliation_writes(
+    db: Session, airflow: Switchable, conn_id: uuid.UUID
+) -> None:
+    connection_monitor_service.run_cycle(db)
+    conn = _conn(db, conn_id)
+    conn.next_monitor_at = None
+    db.commit()
+
+    summary = connection_monitor_service.run_cycle(db)
+
+    assert summary.unchanged == 1
+    assert summary.dag_changes == 0
+    assert summary.poll_requests == 1
+
+
+def test_failed_connection_backoff_is_persisted(
+    db: Session, airflow: Switchable, conn_id: uuid.UUID
+) -> None:
+    connection_monitor_service.run_cycle(db)
+    airflow.down = True
+    conn = _conn(db, conn_id)
+    conn.next_monitor_at = None
+    db.commit()
+
+    connection_monitor_service.run_cycle(db)
+    conn = _conn(db, conn_id)
+    request_count = len(airflow.server.requests)
+
+    summary = connection_monitor_service.run_cycle(db)
+
+    assert conn.last_health_status == "UNREACHABLE"
+    assert conn.monitor_failure_count == 1
+    assert conn.next_monitor_at is not None
+    assert summary.skipped == 1
+    assert len(airflow.server.requests) == request_count
+
+
 def test_cycle_refreshes_when_one_dag_is_stale(
     db: Session, airflow: Switchable, conn_id: uuid.UUID, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -121,6 +175,8 @@ def test_cycle_refreshes_when_one_dag_is_stale(
 
     assert airflow_service.dag_sync_due(conn, now) is True
     airflow.server.dags = []
+    conn.next_monitor_at = None
+    db.commit()
     summary = connection_monitor_service.run_cycle(db)
 
     assert summary.skipped == 0
@@ -132,7 +188,13 @@ def test_outage_and_recovery_are_detected_and_audited_once(
 ) -> None:
     connection_monitor_service.run_cycle(db)
     airflow.down = True
+    conn = _conn(db, conn_id)
+    conn.next_monitor_at = None
+    db.commit()
     connection_monitor_service.run_cycle(db)
+    conn = _conn(db, conn_id)
+    conn.next_monitor_at = None
+    db.commit()
     connection_monitor_service.run_cycle(db)  # still down: no second transition record
 
     conn = _conn(db, conn_id)
@@ -140,6 +202,9 @@ def test_outage_and_recovery_are_detected_and_audited_once(
     assert not conn.is_live
 
     airflow.down = False
+    conn = _conn(db, conn_id)
+    conn.next_monitor_at = None
+    db.commit()
     connection_monitor_service.run_cycle(db)
     assert _conn(db, conn_id).is_live
     assert [(t["from"], t["to"]) for t in _transitions(db)] == [
@@ -156,7 +221,11 @@ def test_healthy_but_stale_is_not_live(
     conn = _conn(db, conn_id)
     settings = get_settings()
     too_old = (
-        2 * settings.AIRFLOW_MONITOR_INTERVAL_SECONDS
+        2
+        * max(
+            settings.AIRFLOW_MONITOR_INTERVAL_SECONDS,
+            settings.AIRFLOW_HEALTHY_POLL_INTERVAL_SECONDS,
+        )
         + settings.AIRFLOW_CONNECT_TIMEOUT_SECONDS
         + settings.AIRFLOW_READ_TIMEOUT_SECONDS
         + 1

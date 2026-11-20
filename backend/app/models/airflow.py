@@ -69,6 +69,9 @@ class AirflowConnection(TimestampMixin, Base):
     last_health_message: Mapped[str | None] = mapped_column(Text)
     last_latency_ms: Mapped[int | None]
     last_checked_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    last_dag_hash: Mapped[str | None] = mapped_column(String(64))
+    next_monitor_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    monitor_failure_count: Mapped[int] = mapped_column(default=0, server_default=text("0"))
     created_by: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL")
     )
@@ -93,7 +96,11 @@ class AirflowConnection(TimestampMixin, Base):
             return False
         # Two monitor intervals plus one worst-case Airflow call.
         max_age = (
-            2 * settings.AIRFLOW_MONITOR_INTERVAL_SECONDS
+            2
+            * max(
+                settings.AIRFLOW_MONITOR_INTERVAL_SECONDS,
+                settings.AIRFLOW_HEALTHY_POLL_INTERVAL_SECONDS,
+            )
             + settings.AIRFLOW_CONNECT_TIMEOUT_SECONDS
             + settings.AIRFLOW_READ_TIMEOUT_SECONDS
         )

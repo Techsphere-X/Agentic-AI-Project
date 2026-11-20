@@ -10,17 +10,20 @@ only shows a connection's DAGs while `airflow_service.is_live` holds, so users n
 DAG list presented as current.
 """
 
+import hashlib
+import json
 import logging
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import anyio
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.exceptions import AppError
 from app.db.base import utcnow
 from app.models.airflow import AirflowConnection
@@ -53,6 +56,7 @@ class _Fetch:
     dags: list[AirflowDagSummary] | None = None
     result: ConnectionTestResult | None = None
     latency_ms: int | None = None
+    attempts: int = 0
 
 
 @dataclass
@@ -63,6 +67,9 @@ class CycleSummary:
     healthy: int = 0
     failing: int = 0
     skipped: int = 0
+    poll_requests: int = 0
+    unchanged: int = 0
+    dag_changes: int = 0
     databases_healthy: int = 0
     databases_failing: int = 0
     transitions: list[dict[str, str]] = field(default_factory=list)
@@ -71,20 +78,40 @@ class CycleSummary:
 
 async def _fetch(adapter: AirflowAdapter) -> _Fetch:
     started = time.perf_counter()
-    logger.debug("Polling Airflow DAG list")
-    try:
-        dags = await adapter.list_dags()
-    except AirflowAdapterError as exc:
-        return _Fetch(result=exc.result)
-    except Exception:  # an adapter bug must not stop the other connections
-        logger.exception("Unexpected error listing DAGs")
-        return _Fetch(
-            result=ConnectionTestResult(
-                status=ConnectionStatus.AIRFLOW_ERROR,
-                message="Unexpected error while contacting Airflow. See server logs.",
+    settings = get_settings()
+    max_attempts = max(1, settings.AIRFLOW_MONITOR_RETRIES + 1)
+    for attempt in range(max_attempts):
+        logger.debug("Polling Airflow DAG list (attempt %s/%s)", attempt + 1, max_attempts)
+        try:
+            dags = await adapter.list_dags()
+        except AirflowAdapterError as exc:
+            if (
+                attempt + 1 < max_attempts
+                and exc.result.status
+                in (
+                    ConnectionStatus.UNREACHABLE,
+                    ConnectionStatus.TLS_ERROR,
+                    ConnectionStatus.AIRFLOW_ERROR,
+                )
+            ):
+                await anyio.sleep(settings.AIRFLOW_MONITOR_RETRY_BASE_SECONDS * (2**attempt))
+                continue
+            return _Fetch(result=exc.result, attempts=attempt + 1)
+        except Exception:  # an adapter bug must not stop the other connections
+            logger.exception("Unexpected error listing DAGs")
+            return _Fetch(
+                result=ConnectionTestResult(
+                    status=ConnectionStatus.AIRFLOW_ERROR,
+                    message="Unexpected error while contacting Airflow. See server logs.",
+                ),
+                attempts=attempt + 1,
             )
+        return _Fetch(
+            dags=list(dags),
+            latency_ms=int((time.perf_counter() - started) * 1000),
+            attempts=attempt + 1,
         )
-    return _Fetch(dags=list(dags), latency_ms=int((time.perf_counter() - started) * 1000))
+    raise AssertionError("Airflow monitor exhausted retries without returning")
 
 
 def _fetch_all(adapters: dict[str, AirflowAdapter]) -> dict[str, _Fetch]:
@@ -110,14 +137,39 @@ def _record(
     now: datetime,
     actor: User | None,
     summary: CycleSummary | None,
-) -> None:
+) -> tuple[int, int, int]:
+    settings = get_settings()
     before = conn.last_health_status
     if fetch.dags is not None:
         airflow_service.mark_healthy(conn, fetch.latency_ms, now)
-        airflow_service.apply_remote_dags(db, conn, fetch.dags, now)
+        dag_hash = _dag_fingerprint(fetch.dags)
+        if conn.last_dag_hash == dag_hash:
+            changes = (0, 0, 0)
+            if summary is not None:
+                summary.unchanged += 1
+        else:
+            changes = airflow_service.apply_remote_dags(db, conn, fetch.dags, now)
+            conn.last_dag_hash = dag_hash
+        conn.monitor_failure_count = 0
+        conn.next_monitor_at = now + timedelta(
+            seconds=max(
+                settings.AIRFLOW_MONITOR_INTERVAL_SECONDS,
+                settings.AIRFLOW_HEALTHY_POLL_INTERVAL_SECONDS,
+            )
+        )
     else:
         assert fetch.result is not None
         airflow_service.store_health(conn, fetch.result, now)
+        conn.monitor_failure_count += 1
+        delay = min(
+            settings.AIRFLOW_FAILED_POLL_MAX_SECONDS,
+            settings.AIRFLOW_MONITOR_INTERVAL_SECONDS
+            * (2 ** min(conn.monitor_failure_count - 1, 30)),
+        )
+        conn.next_monitor_at = now + timedelta(seconds=delay)
+        changes = (0, 0, 0)
+    if summary is not None:
+        summary.dag_changes += sum(changes)
     after = conn.last_health_status
     if before != after:
         audit_service.record(
@@ -132,6 +184,23 @@ def _record(
             summary.transitions.append({"connection": conn.name, "from": before, "to": after})
         log = logger.info if after == ConnectionStatus.HEALTHY else logger.warning
         log("Airflow connection %s: %s -> %s", conn.name, before, after)
+    return changes
+
+
+def _dag_fingerprint(dags: Sequence[AirflowDagSummary]) -> str:
+    payload = [
+        {
+            "dag_id": dag.dag_id,
+            "description": dag.description,
+            "schedule_summary": dag.schedule_summary,
+            "is_paused": dag.is_paused,
+            "tags": sorted(dag.tags),
+        }
+        for dag in sorted(dags, key=lambda item: item.dag_id)
+    ]
+    return hashlib.sha256(
+        json.dumps(payload, separators=(",", ":"), sort_keys=True).encode()
+    ).hexdigest()
 
 
 def _adapters(
@@ -171,10 +240,16 @@ def run_cycle(db: Session, *, trigger: str = "schedule", actor: User | None = No
         .order_by(AirflowConnection.name)
     ).all()
     now = utcnow()
-    due = [conn for conn in conns if airflow_service.dag_sync_due(conn, now)]
+    due = [
+        conn
+        for conn in conns
+        if (conn.next_monitor_at is None or conn.next_monitor_at <= now)
+        and airflow_service.dag_sync_due(conn, now)
+    ]
     summary.skipped = len(conns) - len(due)
     adapters, fetches = _adapters(due)
     fetches.update(_fetch_all(adapters))
+    summary.poll_requests = sum(fetch.attempts for fetch in fetches.values())
     finished = utcnow()  # when the answers arrived; slow peers must not look older than they are
 
     for conn in conns:
@@ -184,7 +259,7 @@ def run_cycle(db: Session, *, trigger: str = "schedule", actor: User | None = No
             continue
         fetch = fetches[str(conn.id)]
         try:
-            _record(db, conn, fetch, finished, actor, summary)
+            changes = _record(db, conn, fetch, finished, actor, summary)
             db.commit()
         except SQLAlchemyError as exc:  # e.g. a concurrent manual sync inserted the same DAG
             db.rollback()
@@ -195,6 +270,17 @@ def run_cycle(db: Session, *, trigger: str = "schedule", actor: User | None = No
             summary.healthy += 1
         else:
             summary.failing += 1
+        logger.info(
+            "Airflow monitor poll",
+            extra={
+                "event": "airflow_monitor_poll",
+                "connection": conn.name,
+                "attempts": fetch.attempts,
+                "success": fetch.dags is not None,
+                "dag_changes": sum(changes),
+                "latency_ms": fetch.latency_ms,
+            },
+        )
 
     try:
         databases = database_connection_service.check_all(db, actor=actor)
